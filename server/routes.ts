@@ -66,9 +66,13 @@ export async function registerRoutes(
   });
 
   async function processReport(reportId: number, weekStart: Date, weekEnd: Date) {
+    console.log("Starting report processing for report:", reportId);
     try {
+      console.log("Getting Google Calendar client...");
       const calendar = await getUncachableGoogleCalendarClient();
+      console.log("Getting Google Drive client...");
       const drive = await getUncachableGoogleDriveClient();
+      console.log("Clients obtained, fetching events...");
 
       const eventsResponse = await calendar.events.list({
         calendarId: "primary",
@@ -80,6 +84,7 @@ export async function registerRoutes(
       });
 
       const events = eventsResponse.data.items || [];
+      console.log(`Found ${events.length} calendar events`);
 
       for (const event of events) {
         if (!event.id || !event.summary || !event.start?.dateTime || !event.end?.dateTime) {
