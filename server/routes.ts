@@ -7,11 +7,7 @@ import { GoogleGenAI } from "@google/genai";
 import { startOfWeek, endOfWeek, subWeeks, format } from "date-fns";
 
 const ai = new GoogleGenAI({
-  apiKey: process.env.AI_INTEGRATIONS_GEMINI_API_KEY,
-  httpOptions: {
-    apiVersion: "",
-    baseUrl: process.env.AI_INTEGRATIONS_GEMINI_BASE_URL,
-  },
+  apiKey: process.env.GEMINI_API_KEY,
 });
 
 export async function registerRoutes(
@@ -104,7 +100,7 @@ export async function registerRoutes(
             id: f.id || "",
             name: f.name || "",
             mimeType: f.mimeType || "",
-            webViewLink: f.webViewLink,
+            webViewLink: f.webViewLink || undefined,
           }));
         } catch (err) {
           console.log("Could not search Drive files:", err);
