@@ -45,11 +45,13 @@ Preferred communication style: Simple, everyday language.
   - `conversations` / `messages` - AI chat history
 
 ### AI Integration
-- **Provider**: Google Gemini via Replit AI Integrations
-- **Models Used**: 
-  - `gemini-2.5-flash` - Fast text generation for summaries
-  - `gemini-2.5-flash-image` - Image generation capability
-- **Utilities**: Batch processing with rate limiting and retry logic (`server/replit_integrations/batch/`)
+- **Provider**: Google Gemini via user's personal API key (GEMINI_API_KEY)
+- **Model Used**: `gemini-2.5-flash` - Fast text generation for analysis and synthesis
+- **Multi-Agent Architecture**:
+  1. **Meeting Analysis Agent**: Processes each meeting sequentially with deep analysis, extracting structured JSON with customers, topics, key points, and action items
+  2. **Synthesis Agent**: Aggregates all meeting findings to create a scannable executive summary grouped by customer/project
+  3. **Chat Agent**: Provides conversational interface with full context of meetings, emails, notes, and action items
+- **Robust Parsing**: JSON extraction handles code fences and includes fallbacks to ensure all meetings are included in synthesis
 
 ### Application Pages
 1. **Dashboard** - Weekly priority overview with executive summary and action items
