@@ -3,6 +3,7 @@ import { createServer, type Server } from "http";
 import { storage } from "./storage";
 import { getUncachableGoogleCalendarClient } from "./google-calendar";
 import { getUncachableGoogleDriveClient, findRelatedFilesForMeeting } from "./google-drive";
+import { getEmailsForDateRange, getRecentEmails, searchEmails, type EmailMessage } from "./google-gmail";
 import { GoogleGenAI } from "@google/genai";
 import { startOfWeek, endOfWeek, subWeeks, format } from "date-fns";
 
@@ -366,6 +367,123 @@ Be helpful and concise.`;
     }
   });
 
+  // ==================== EMAILS ====================
+
+  app.get("/api/emails", async (req, res) => {
+    try {
+      const latestReport = await storage.getLatestPriorityReport();
+      if (!latestReport) {
+        return res.json([]);
+      }
+      const emails = await storage.getEmailSummariesByReport(latestReport.id);
+      res.json(emails);
+    } catch (error) {
+      console.error("Error fetching emails:", error);
+      res.status(500).json({ error: "Failed to fetch emails" });
+    }
+  });
+
+  app.get("/api/emails/recent", async (req, res) => {
+    try {
+      const emails = await getRecentEmails(20, 7);
+      res.json(emails.map(e => ({
+        id: e.id,
+        subject: e.subject,
+        from: e.from,
+        to: e.to,
+        date: e.date,
+        snippet: e.snippet,
+      })));
+    } catch (error) {
+      console.error("Error fetching recent emails:", error);
+      res.status(500).json({ error: "Failed to fetch emails" });
+    }
+  });
+
+  app.post("/api/emails/sync", async (req, res) => {
+    try {
+      const latestReport = await storage.getLatestPriorityReport();
+      if (!latestReport) {
+        return res.status(400).json({ error: "No report available. Generate a report first." });
+      }
+
+      const emails = await getEmailsForDateRange(latestReport.weekStart, latestReport.weekEnd);
+      console.log(`Found ${emails.length} emails for the week`);
+
+      const syncedEmails = [];
+      for (const email of emails.slice(0, 30)) {
+        try {
+          const emailSummary = await analyzeEmail(email);
+          
+          const saved = await storage.createEmailSummary({
+            reportId: latestReport.id,
+            gmailId: email.id,
+            threadId: email.threadId,
+            subject: email.subject,
+            fromAddress: email.from,
+            toAddress: email.to,
+            sentAt: email.date,
+            snippet: email.snippet,
+            summary: emailSummary.summary,
+            actionRequired: emailSummary.actionRequired,
+            priority: emailSummary.priority,
+          });
+          syncedEmails.push(saved);
+        } catch (err) {
+          console.error(`Error processing email ${email.id}:`, err);
+        }
+      }
+
+      res.json({ synced: syncedEmails.length });
+    } catch (error) {
+      console.error("Error syncing emails:", error);
+      res.status(500).json({ error: "Failed to sync emails" });
+    }
+  });
+
+  async function analyzeEmail(email: EmailMessage): Promise<{ summary: string; actionRequired: boolean; priority: string }> {
+    const prompt = `Analyze this email briefly:
+
+Subject: ${email.subject}
+From: ${email.from}
+To: ${email.to}
+Date: ${format(email.date, "MMMM d, yyyy h:mm a")}
+Snippet: ${email.snippet}
+
+Provide in JSON format:
+{
+  "summary": "1-2 sentence summary of the email's purpose",
+  "actionRequired": true/false (does this email require a response or action?),
+  "priority": "high"/"medium"/"low" (based on urgency and importance)
+}`;
+
+    try {
+      const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+      });
+
+      const text = response.text || "";
+      const jsonMatch = text.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        return {
+          summary: parsed.summary || "",
+          actionRequired: parsed.actionRequired || false,
+          priority: parsed.priority || "medium",
+        };
+      }
+    } catch (err) {
+      console.error("AI email analysis failed:", err);
+    }
+
+    return {
+      summary: email.snippet,
+      actionRequired: false,
+      priority: "medium",
+    };
+  }
+
   // ==================== CONVERSATIONS ====================
 
   app.get("/api/conversations", async (req, res) => {
@@ -431,6 +549,7 @@ Be helpful and concise.`;
         const meetings = await storage.getMeetingSummariesByReport(latestReport.id);
         const actionItems = await storage.getActionItemsByReport(latestReport.id);
         const notes = await storage.getAllNotes();
+        const emails = await storage.getEmailSummariesByReport(latestReport.id);
 
         contextInfo = `
 CONTEXT - User's Weekly Data:
@@ -443,12 +562,15 @@ ${meetings.slice(0, 5).map((m) => `- ${m.title} (${format(new Date(m.startTime),
 Pending Action Items (${actionItems.filter((a) => !a.isComplete).length}):
 ${actionItems.filter((a) => !a.isComplete).slice(0, 5).map((a) => `- [${a.priority}] ${a.description}`).join("\n")}
 
+Recent Emails (${emails.length}):
+${emails.slice(0, 5).map((e) => `- ${e.subject} from ${e.fromAddress}: ${e.summary || e.snippet}`).join("\n")}
+
 Recent Notes (${notes.length}):
 ${notes.slice(0, 5).map((n) => `- ${n.title}`).join("\n")}
 `;
       }
 
-      const systemPrompt = `You are an AI assistant for the Monday Priorities app. You help users understand their weekly priorities, meetings, notes, and action items.
+      const systemPrompt = `You are an AI assistant for the Monday Priorities app. You help users understand their weekly priorities, meetings, emails, notes, and action items.
 
 ${contextInfo}
 

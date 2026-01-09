@@ -4,6 +4,7 @@ import {
   meetingSummaries,
   actionItems,
   notes,
+  emailSummaries,
   conversations,
   messages,
   type User,
@@ -16,6 +17,8 @@ import {
   type InsertActionItem,
   type Note,
   type InsertNote,
+  type EmailSummary,
+  type InsertEmailSummary,
   type Conversation,
   type InsertConversation,
   type Message,
@@ -57,6 +60,12 @@ export interface IStorage {
   getAllNotes(): Promise<Note[]>;
   createNote(note: InsertNote): Promise<Note>;
   updateNote(id: number, updates: Partial<InsertNote>): Promise<Note | undefined>;
+
+  // Email Summaries
+  getEmailSummary(id: number): Promise<EmailSummary | undefined>;
+  getEmailSummariesByReport(reportId: number): Promise<EmailSummary[]>;
+  createEmailSummary(email: InsertEmailSummary): Promise<EmailSummary>;
+  updateEmailSummary(id: number, updates: Partial<InsertEmailSummary>): Promise<EmailSummary | undefined>;
 
   // Conversations
   getConversation(id: number): Promise<Conversation | undefined>;
@@ -181,6 +190,26 @@ export class DatabaseStorage implements IStorage {
 
   async updateNote(id: number, updates: Partial<InsertNote>): Promise<Note | undefined> {
     const [updated] = await db.update(notes).set(updates).where(eq(notes.id, id)).returning();
+    return updated || undefined;
+  }
+
+  // Email Summaries
+  async getEmailSummary(id: number): Promise<EmailSummary | undefined> {
+    const [email] = await db.select().from(emailSummaries).where(eq(emailSummaries.id, id));
+    return email || undefined;
+  }
+
+  async getEmailSummariesByReport(reportId: number): Promise<EmailSummary[]> {
+    return db.select().from(emailSummaries).where(eq(emailSummaries.reportId, reportId)).orderBy(desc(emailSummaries.sentAt));
+  }
+
+  async createEmailSummary(email: InsertEmailSummary): Promise<EmailSummary> {
+    const [created] = await db.insert(emailSummaries).values(email).returning();
+    return created;
+  }
+
+  async updateEmailSummary(id: number, updates: Partial<InsertEmailSummary>): Promise<EmailSummary | undefined> {
+    const [updated] = await db.update(emailSummaries).set(updates).where(eq(emailSummaries.id, id)).returning();
     return updated || undefined;
   }
 

@@ -106,6 +106,31 @@ export const insertNoteSchema = createInsertSchema(notes).omit({
 export type InsertNote = z.infer<typeof insertNoteSchema>;
 export type Note = typeof notes.$inferSelect;
 
+// Email Summaries - Analyzed emails for the week
+export const emailSummaries = pgTable("email_summaries", {
+  id: serial("id").primaryKey(),
+  reportId: integer("report_id").references(() => priorityReports.id, { onDelete: "cascade" }),
+  gmailId: text("gmail_id").notNull(),
+  threadId: text("thread_id"),
+  subject: text("subject").notNull(),
+  fromAddress: text("from_address").notNull(),
+  toAddress: text("to_address"),
+  sentAt: timestamp("sent_at").notNull(),
+  snippet: text("snippet"),
+  summary: text("summary"),
+  actionRequired: boolean("action_required").default(false),
+  priority: text("priority").default("medium"), // high, medium, low
+  createdAt: timestamp("created_at").default(sql`CURRENT_TIMESTAMP`).notNull(),
+});
+
+export const insertEmailSummarySchema = createInsertSchema(emailSummaries).omit({
+  id: true,
+  createdAt: true,
+});
+
+export type InsertEmailSummary = z.infer<typeof insertEmailSummarySchema>;
+export type EmailSummary = typeof emailSummaries.$inferSelect;
+
 // Chat Conversations
 export const conversations = pgTable("conversations", {
   id: serial("id").primaryKey(),
