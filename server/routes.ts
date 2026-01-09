@@ -2,7 +2,7 @@ import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { storage } from "./storage";
 import { getUncachableGoogleCalendarClient } from "./google-calendar";
-import { getUncachableGoogleDriveClient } from "./google-drive";
+import { getUncachableGoogleDriveClient, findRelatedFilesForMeeting } from "./google-drive";
 import { GoogleGenAI } from "@google/genai";
 import { startOfWeek, endOfWeek, subWeeks, format } from "date-fns";
 
@@ -95,17 +95,21 @@ export async function registerRoutes(
 
         let relatedFiles: { id: string; name: string; mimeType: string; webViewLink?: string }[] = [];
         try {
-          const searchQuery = event.summary.split(" ").slice(0, 3).join(" ");
-          const filesResponse = await drive.files.list({
-            q: `name contains '${searchQuery.replace(/'/g, "\\'")}' and trashed = false`,
-            fields: "files(id, name, mimeType, webViewLink)",
-            pageSize: 5,
-          });
-          relatedFiles = (filesResponse.data.files || []).map((f) => ({
-            id: f.id || "",
-            name: f.name || "",
-            mimeType: f.mimeType || "",
-            webViewLink: f.webViewLink || undefined,
+          console.log(`Searching for files related to meeting: ${event.summary}`);
+          const meetingContext = {
+            title: event.summary,
+            description: event.description || undefined,
+            attendees: attendees,
+            startTime: new Date(event.start.dateTime),
+            endTime: new Date(event.end.dateTime),
+          };
+          const foundFiles = await findRelatedFilesForMeeting(drive, meetingContext);
+          console.log(`Found ${foundFiles.length} related files for meeting: ${event.summary}`);
+          relatedFiles = foundFiles.map((f) => ({
+            id: f.id,
+            name: f.name,
+            mimeType: f.mimeType,
+            webViewLink: f.webViewLink,
           }));
         } catch (err) {
           console.log("Could not search Drive files:", err);
