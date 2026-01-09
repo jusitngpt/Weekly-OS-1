@@ -63,8 +63,17 @@ Preferred communication style: Simple, everyday language.
 
 ### Third-Party Integrations
 - **Google Calendar**: OAuth connection via Replit Connectors for calendar event access
-- **Google Drive**: OAuth connection via Replit Connectors for document syncing
-- **Google Gemini AI**: Text and image generation via Replit AI Integrations (no separate API key needed)
+- **Google Drive**: OAuth connection via Replit Connectors for document syncing with enhanced file search
+- **Google Gemini AI**: Text and image generation via user's personal API key (GEMINI_API_KEY)
+
+### Enhanced Google Drive File Search
+The app uses 4 intelligent search strategies to find relevant files for each meeting:
+1. **Time-based search**: Files modified within ±1 day of the meeting time
+2. **Recent activity search**: Files viewed in the last 7 days
+3. **Content-based search**: Full-text search using OR queries for meeting keywords
+4. **Name-based search**: Files with names matching meeting title keywords
+
+Results are merged with deduplication, scored by relevance, and ordered by score + last viewed time.
 
 ### Key NPM Packages
 - `@google/genai` - Google Generative AI client
@@ -77,8 +86,7 @@ Preferred communication style: Simple, everyday language.
 
 ### Environment Variables Required
 - `DATABASE_URL` - PostgreSQL connection string
-- `AI_INTEGRATIONS_GEMINI_API_KEY` - Provided by Replit AI Integrations
-- `AI_INTEGRATIONS_GEMINI_BASE_URL` - Gemini API base URL from Replit
+- `GEMINI_API_KEY` - User's personal Gemini API key for AI features
 - Replit Connector tokens for Google Calendar/Drive (auto-managed)
 
 ### Development Commands
