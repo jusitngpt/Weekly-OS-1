@@ -285,9 +285,40 @@ export default function Dashboard() {
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-muted-foreground leading-relaxed" data-testid="text-executive-summary">
-                  {report.executiveSummary}
-                </p>
+                <div 
+                  className="prose prose-sm dark:prose-invert max-w-none text-muted-foreground"
+                  data-testid="text-executive-summary"
+                >
+                  {report.executiveSummary.split('\n').map((line, idx) => {
+                    if (line.startsWith('**') && line.endsWith('**')) {
+                      return (
+                        <h3 key={idx} className="text-base font-semibold text-foreground mt-4 mb-2 first:mt-0">
+                          {line.replace(/\*\*/g, '')}
+                        </h3>
+                      );
+                    }
+                    if (line.match(/^\d+\./)) {
+                      return (
+                        <div key={idx} className="flex gap-2 ml-2 my-1">
+                          <span className="text-primary font-medium">{line.split('.')[0]}.</span>
+                          <span>{line.substring(line.indexOf('.') + 1).trim()}</span>
+                        </div>
+                      );
+                    }
+                    if (line.startsWith('- ')) {
+                      return (
+                        <div key={idx} className="flex gap-2 ml-2 my-1">
+                          <span className="text-primary">-</span>
+                          <span>{line.substring(2)}</span>
+                        </div>
+                      );
+                    }
+                    if (line.trim()) {
+                      return <p key={idx} className="my-2">{line}</p>;
+                    }
+                    return null;
+                  })}
+                </div>
               </CardContent>
             </Card>
           )}

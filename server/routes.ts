@@ -87,11 +87,23 @@ export async function registerRoutes(
       const events = eventsResponse.data.items || [];
       console.log(`Found ${events.length} calendar events`);
 
+      const meetingFindings: Array<{
+        title: string;
+        date: string;
+        customers: string[];
+        topics: string[];
+        summary: string;
+        keyPoints: string[];
+        actionItems: string[];
+        relatedFiles: string[];
+      }> = [];
+
       for (const event of events) {
         if (!event.id || !event.summary || !event.start?.dateTime || !event.end?.dateTime) {
           continue;
         }
 
+        console.log(`\n--- Processing meeting: ${event.summary} ---`);
         const attendees = event.attendees?.map((a) => a.email || "Unknown") || [];
 
         let relatedFiles: { id: string; name: string; mimeType: string; webViewLink?: string }[] = [];
@@ -127,78 +139,166 @@ export async function registerRoutes(
         });
 
         try {
-          const prompt = `Analyze this meeting and provide a brief summary and key outcomes.
+          const analysisPrompt = `You are analyzing a single meeting in depth. Extract structured insights.
 
-Meeting: ${event.summary}
-Date: ${format(new Date(event.start.dateTime), "EEEE, MMMM d, yyyy")}
-Time: ${format(new Date(event.start.dateTime), "h:mm a")} - ${format(new Date(event.end.dateTime), "h:mm a")}
-Attendees: ${attendees.join(", ")}
-Description: ${event.description || "No description provided"}
+MEETING DETAILS:
+- Title: ${event.summary}
+- Date: ${format(new Date(event.start.dateTime), "EEEE, MMMM d, yyyy")}
+- Time: ${format(new Date(event.start.dateTime), "h:mm a")} - ${format(new Date(event.end.dateTime), "h:mm a")}
+- Duration: ${Math.round((new Date(event.end.dateTime).getTime() - new Date(event.start.dateTime).getTime()) / 60000)} minutes
+- Attendees: ${attendees.length > 0 ? attendees.join(", ") : "None listed"}
+- Description: ${event.description || "No description"}
 
-Provide:
-1. A 2-3 sentence summary of what this meeting was likely about
-2. Key outcomes or decisions that may have been made
-3. List any action items or follow-ups needed (format each as a separate line starting with "- ACTION:")
+RELATED FILES FROM GOOGLE DRIVE (${relatedFiles.length} found):
+${relatedFiles.slice(0, 8).map((f) => `- ${f.name} (${f.mimeType})`).join("\n") || "No files found"}
 
-Be concise and professional.`;
+Provide analysis in this exact JSON format:
+{
+  "customers": ["List customer/client/company names mentioned or implied"],
+  "topics": ["Key topics or projects discussed"],
+  "summary": "2-3 sentence summary of meeting purpose and context",
+  "keyPoints": ["Bullet point 1", "Bullet point 2", "Bullet point 3"],
+  "actionItems": ["Specific action with owner if known", "Another action"],
+  "priority": "high/medium/low based on business impact"
+}
+
+Focus on extracting concrete, actionable insights. Be specific about customer names and project names.`;
 
           const response = await ai.models.generateContent({
             model: "gemini-2.5-flash",
-            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            contents: [{ role: "user", parts: [{ text: analysisPrompt }] }],
           });
 
           const analysisText = response.text || "";
+          const jsonMatch = analysisText.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/) || 
+                           analysisText.match(/(\{[\s\S]*\})/);
           
-          const lines = analysisText.split("\n");
-          const actionLines = lines.filter((line) => line.trim().startsWith("- ACTION:"));
-          const summaryLines = lines.filter((line) => !line.trim().startsWith("- ACTION:"));
-
-          await storage.updateMeetingSummary(meeting.id, {
-            summary: summaryLines.slice(0, 5).join("\n").trim(),
-            outcomes: summaryLines.slice(5).join("\n").trim() || undefined,
-          });
-
-          for (const actionLine of actionLines) {
-            const description = actionLine.replace("- ACTION:", "").trim();
-            if (description) {
-              const isHighPriority = description.toLowerCase().includes("urgent") ||
-                description.toLowerCase().includes("asap") ||
-                description.toLowerCase().includes("immediately");
-
-              await storage.createActionItem({
-                meetingId: meeting.id,
-                reportId,
-                description,
-                priority: isHighPriority ? "high" : "medium",
-              });
+          let parsed: any = null;
+          if (jsonMatch) {
+            try {
+              const jsonStr = jsonMatch[1] || jsonMatch[0];
+              parsed = JSON.parse(jsonStr);
+            } catch (parseErr) {
+              console.log("JSON parsing failed for meeting:", event.summary, parseErr);
             }
+          }
+
+          if (parsed) {
+            const keyPointsText = (parsed.keyPoints || []).map((p: string) => `* ${p}`).join("\n");
+            const summaryText = `${parsed.summary}\n\n**Key Points:**\n${keyPointsText}`;
+            
+            await storage.updateMeetingSummary(meeting.id, {
+              summary: summaryText,
+              outcomes: (parsed.keyPoints || []).join(" | "),
+            });
+
+            for (const actionItem of parsed.actionItems || []) {
+              if (actionItem && actionItem.trim()) {
+                await storage.createActionItem({
+                  meetingId: meeting.id,
+                  reportId,
+                  description: actionItem.trim(),
+                  priority: parsed.priority || "medium",
+                });
+              }
+            }
+
+            meetingFindings.push({
+              title: event.summary,
+              date: format(new Date(event.start.dateTime), "MMM d"),
+              customers: parsed.customers || [],
+              topics: parsed.topics || [],
+              summary: parsed.summary || "",
+              keyPoints: parsed.keyPoints || [],
+              actionItems: parsed.actionItems || [],
+              relatedFiles: relatedFiles.slice(0, 5).map((f) => f.name),
+            });
+          } else {
+            console.log("Fallback: Adding meeting to findings without structured data:", event.summary);
+            await storage.updateMeetingSummary(meeting.id, {
+              summary: analysisText.slice(0, 500) || `Meeting: ${event.summary}`,
+            });
+            
+            meetingFindings.push({
+              title: event.summary,
+              date: format(new Date(event.start.dateTime), "MMM d"),
+              customers: [],
+              topics: [event.summary],
+              summary: analysisText.slice(0, 200) || `Meeting titled "${event.summary}"`,
+              keyPoints: [],
+              actionItems: [],
+              relatedFiles: relatedFiles.slice(0, 5).map((f) => f.name),
+            });
           }
         } catch (aiError) {
           console.log("AI analysis failed for meeting:", event.summary, aiError);
+          meetingFindings.push({
+            title: event.summary,
+            date: format(new Date(event.start.dateTime), "MMM d"),
+            customers: [],
+            topics: [],
+            summary: `Meeting: ${event.summary} (analysis unavailable)`,
+            keyPoints: [],
+            actionItems: [],
+            relatedFiles: relatedFiles.slice(0, 5).map((f) => f.name),
+          });
         }
       }
 
-      const meetings = await storage.getMeetingSummariesByReport(reportId);
-      const actionItems = await storage.getActionItemsByReport(reportId);
+      console.log(`\n--- Synthesizing ${meetingFindings.length} meeting findings ---`);
+      
+      const allCustomers = Array.from(new Set(meetingFindings.flatMap((m) => m.customers)));
+      const allTopics = Array.from(new Set(meetingFindings.flatMap((m) => m.topics)));
+      const allActionItems = await storage.getActionItemsByReport(reportId);
 
       let executiveSummary = "";
-      if (meetings.length > 0) {
+      if (meetingFindings.length > 0) {
         try {
-          const summaryPrompt = `Create a brief executive summary for a weekly priorities document.
+          const synthesisPrompt = `You are a synthesis agent creating a scannable weekly priorities report.
 
-Week: ${format(weekStart, "MMMM d")} - ${format(weekEnd, "MMMM d, yyyy")}
+WEEK: ${format(weekStart, "MMMM d")} - ${format(weekEnd, "MMMM d, yyyy")}
 
-Meetings this week (${meetings.length} total):
-${meetings.map((m) => `- ${m.title}: ${m.summary || "No summary"}`).join("\n")}
+MEETING FINDINGS (${meetingFindings.length} meetings analyzed):
+${meetingFindings.map((m) => `
+## ${m.title} (${m.date})
+- Customers: ${m.customers.join(", ") || "N/A"}
+- Topics: ${m.topics.join(", ") || "General"}
+- Summary: ${m.summary}
+- Key Points: ${m.keyPoints.join("; ")}
+- Actions: ${m.actionItems.join("; ")}
+- Related Files: ${m.relatedFiles.join(", ") || "None"}
+`).join("\n")}
 
-Action items (${actionItems.length} total):
-${actionItems.slice(0, 10).map((a) => `- [${a.priority}] ${a.description}`).join("\n")}
+KEY CUSTOMERS/CLIENTS THIS WEEK: ${allCustomers.join(", ") || "None identified"}
+KEY TOPICS/PROJECTS: ${allTopics.join(", ") || "Various"}
+TOTAL ACTION ITEMS: ${allActionItems.length}
 
-Write a 3-4 sentence executive summary highlighting the most important priorities and action items for the upcoming week. Focus on what needs immediate attention.`;
+Create a scannable executive summary with this structure:
+
+**WEEK AT A GLANCE**
+[2-3 sentence high-level summary]
+
+**TOP PRIORITIES**
+1. [Most urgent priority with context]
+2. [Second priority]
+3. [Third priority]
+
+**BY CUSTOMER/PROJECT**
+[Group insights by customer or project name - 2-3 bullets each for active customers]
+
+**IMMEDIATE ACTIONS NEEDED**
+- [Action 1 with deadline if known]
+- [Action 2]
+- [Action 3]
+
+**CONTEXT FOR NEXT WEEK**
+[What to keep in mind going into the next week]
+
+Make it scannable with clear headers, short bullets, and bold text for emphasis.`;
 
           const summaryResponse = await ai.models.generateContent({
             model: "gemini-2.5-flash",
-            contents: [{ role: "user", parts: [{ text: summaryPrompt }] }],
+            contents: [{ role: "user", parts: [{ text: synthesisPrompt }] }],
           });
 
           executiveSummary = summaryResponse.text || "";
@@ -211,6 +311,8 @@ Write a 3-4 sentence executive summary highlighting the most important prioritie
         status: "completed",
         executiveSummary: executiveSummary || "Your weekly priorities report is ready.",
       });
+      
+      console.log("Report processing completed successfully");
     } catch (error) {
       console.error("Error processing report:", error);
       await storage.updatePriorityReport(reportId, { status: "failed" });
