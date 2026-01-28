@@ -6,10 +6,48 @@ import { getUncachableGoogleDriveClient, findRelatedFilesForMeeting } from "./go
 import { getEmailsForDateRange, getRecentEmails, searchEmails, type EmailMessage } from "./google-gmail";
 import { GoogleGenAI } from "@google/genai";
 import { startOfWeek, endOfWeek, subWeeks, format } from "date-fns";
+import pLimit from "p-limit";
+import type { drive_v3 } from "googleapis";
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
 });
+
+// Concurrency limit for parallel processing
+const MEETING_CONCURRENCY = 5;
+const AI_TIMEOUT_MS = 30000; // 30 seconds timeout for AI calls
+
+// Helper to add timeout to promises
+function withTimeout<T>(promise: Promise<T>, ms: number, operation: string): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) =>
+      setTimeout(() => reject(new Error(`${operation} timed out after ${ms}ms`)), ms)
+    ),
+  ]);
+}
+
+// Type for meeting processing result
+interface MeetingFinding {
+  title: string;
+  date: string;
+  customers: string[];
+  topics: string[];
+  summary: string;
+  keyPoints: string[];
+  actionItems: string[];
+  relatedFiles: string[];
+}
+
+// Type for calendar event
+interface CalendarEvent {
+  id?: string | null;
+  summary?: string | null;
+  description?: string | null;
+  start?: { dateTime?: string | null } | null;
+  end?: { dateTime?: string | null } | null;
+  attendees?: Array<{ email?: string | null }> | null;
+}
 
 export async function registerRoutes(
   httpServer: Server,
@@ -66,80 +104,57 @@ export async function registerRoutes(
     }
   });
 
-  async function processReport(reportId: number, weekStart: Date, weekEnd: Date) {
-    console.log("Starting report processing for report:", reportId);
+  // Process a single meeting and return its findings
+  async function processSingleMeeting(
+    event: CalendarEvent,
+    reportId: number,
+    drive: drive_v3.Drive
+  ): Promise<MeetingFinding | null> {
+    if (!event.id || !event.summary || !event.start?.dateTime || !event.end?.dateTime) {
+      return null;
+    }
+
+    console.log(`\n--- Processing meeting: ${event.summary} ---`);
+    const attendees = event.attendees?.map((a) => a.email || "Unknown") || [];
+
+    let relatedFiles: { id: string; name: string; mimeType: string; webViewLink?: string }[] = [];
     try {
-      console.log("Getting Google Calendar client...");
-      const calendar = await getUncachableGoogleCalendarClient();
-      console.log("Getting Google Drive client...");
-      const drive = await getUncachableGoogleDriveClient();
-      console.log("Clients obtained, fetching events...");
+      console.log(`Searching for files related to meeting: ${event.summary}`);
+      const meetingContext = {
+        title: event.summary,
+        description: event.description || undefined,
+        attendees: attendees,
+        startTime: new Date(event.start.dateTime),
+        endTime: new Date(event.end.dateTime),
+      };
+      const foundFiles = await withTimeout(
+        findRelatedFilesForMeeting(drive, meetingContext),
+        15000,
+        `Drive search for ${event.summary}`
+      );
+      console.log(`Found ${foundFiles.length} related files for meeting: ${event.summary}`);
+      relatedFiles = foundFiles.map((f) => ({
+        id: f.id,
+        name: f.name,
+        mimeType: f.mimeType,
+        webViewLink: f.webViewLink,
+      }));
+    } catch (err) {
+      console.log("Could not search Drive files:", err);
+    }
 
-      const eventsResponse = await calendar.events.list({
-        calendarId: "primary",
-        timeMin: weekStart.toISOString(),
-        timeMax: weekEnd.toISOString(),
-        singleEvents: true,
-        orderBy: "startTime",
-        maxResults: 50,
-      });
+    const meeting = await storage.createMeetingSummary({
+      reportId,
+      calendarEventId: event.id,
+      title: event.summary,
+      startTime: new Date(event.start.dateTime),
+      endTime: new Date(event.end.dateTime),
+      attendees,
+      relatedFiles,
+    });
 
-      const events = eventsResponse.data.items || [];
-      console.log(`Found ${events.length} calendar events`);
-
-      const meetingFindings: Array<{
-        title: string;
-        date: string;
-        customers: string[];
-        topics: string[];
-        summary: string;
-        keyPoints: string[];
-        actionItems: string[];
-        relatedFiles: string[];
-      }> = [];
-
-      for (const event of events) {
-        if (!event.id || !event.summary || !event.start?.dateTime || !event.end?.dateTime) {
-          continue;
-        }
-
-        console.log(`\n--- Processing meeting: ${event.summary} ---`);
-        const attendees = event.attendees?.map((a) => a.email || "Unknown") || [];
-
-        let relatedFiles: { id: string; name: string; mimeType: string; webViewLink?: string }[] = [];
-        try {
-          console.log(`Searching for files related to meeting: ${event.summary}`);
-          const meetingContext = {
-            title: event.summary,
-            description: event.description || undefined,
-            attendees: attendees,
-            startTime: new Date(event.start.dateTime),
-            endTime: new Date(event.end.dateTime),
-          };
-          const foundFiles = await findRelatedFilesForMeeting(drive, meetingContext);
-          console.log(`Found ${foundFiles.length} related files for meeting: ${event.summary}`);
-          relatedFiles = foundFiles.map((f) => ({
-            id: f.id,
-            name: f.name,
-            mimeType: f.mimeType,
-            webViewLink: f.webViewLink,
-          }));
-        } catch (err) {
-          console.log("Could not search Drive files:", err);
-        }
-
-        const meeting = await storage.createMeetingSummary({
-          reportId,
-          calendarEventId: event.id,
-          title: event.summary,
-          startTime: new Date(event.start.dateTime),
-          endTime: new Date(event.end.dateTime),
-          attendees,
-          relatedFiles,
-        });
-
-        try {
-          const analysisPrompt = `You are analyzing a single meeting in depth. Extract structured insights.
+    try {
+      const analysisPrompt = `You are analyzing a single meeting in depth. Extract structured insights.
 
 MEETING DETAILS:
 - Title: ${event.summary}
@@ -164,86 +179,135 @@ Provide analysis in this exact JSON format:
 
 Focus on extracting concrete, actionable insights. Be specific about customer names and project names.`;
 
-          const response = await ai.models.generateContent({
-            model: "gemini-2.5-flash",
-            contents: [{ role: "user", parts: [{ text: analysisPrompt }] }],
-          });
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: "gemini-2.5-flash",
+          contents: [{ role: "user", parts: [{ text: analysisPrompt }] }],
+        }),
+        AI_TIMEOUT_MS,
+        `AI analysis for ${event.summary}`
+      );
 
-          const analysisText = response.text || "";
-          const jsonMatch = analysisText.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/) || 
-                           analysisText.match(/(\{[\s\S]*\})/);
-          
-          let parsed: any = null;
-          if (jsonMatch) {
-            try {
-              const jsonStr = jsonMatch[1] || jsonMatch[0];
-              parsed = JSON.parse(jsonStr);
-            } catch (parseErr) {
-              console.log("JSON parsing failed for meeting:", event.summary, parseErr);
-            }
-          }
+      const analysisText = response.text || "";
+      const jsonMatch = analysisText.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/) ||
+                       analysisText.match(/(\{[\s\S]*\})/);
 
-          if (parsed) {
-            const keyPointsText = (parsed.keyPoints || []).map((p: string) => `* ${p}`).join("\n");
-            const summaryText = `${parsed.summary}\n\n**Key Points:**\n${keyPointsText}`;
-            
-            await storage.updateMeetingSummary(meeting.id, {
-              summary: summaryText,
-              outcomes: (parsed.keyPoints || []).join(" | "),
-            });
+      interface ParsedMeetingAnalysis {
+        customers?: string[];
+        topics?: string[];
+        summary?: string;
+        keyPoints?: string[];
+        actionItems?: string[];
+        priority?: "high" | "medium" | "low";
+      }
 
-            for (const actionItem of parsed.actionItems || []) {
-              if (actionItem && actionItem.trim()) {
-                await storage.createActionItem({
-                  meetingId: meeting.id,
-                  reportId,
-                  description: actionItem.trim(),
-                  priority: parsed.priority || "medium",
-                });
-              }
-            }
-
-            meetingFindings.push({
-              title: event.summary,
-              date: format(new Date(event.start.dateTime), "MMM d"),
-              customers: parsed.customers || [],
-              topics: parsed.topics || [],
-              summary: parsed.summary || "",
-              keyPoints: parsed.keyPoints || [],
-              actionItems: parsed.actionItems || [],
-              relatedFiles: relatedFiles.slice(0, 5).map((f) => f.name),
-            });
-          } else {
-            console.log("Fallback: Adding meeting to findings without structured data:", event.summary);
-            await storage.updateMeetingSummary(meeting.id, {
-              summary: analysisText.slice(0, 500) || `Meeting: ${event.summary}`,
-            });
-            
-            meetingFindings.push({
-              title: event.summary,
-              date: format(new Date(event.start.dateTime), "MMM d"),
-              customers: [],
-              topics: [event.summary],
-              summary: analysisText.slice(0, 200) || `Meeting titled "${event.summary}"`,
-              keyPoints: [],
-              actionItems: [],
-              relatedFiles: relatedFiles.slice(0, 5).map((f) => f.name),
-            });
-          }
-        } catch (aiError) {
-          console.log("AI analysis failed for meeting:", event.summary, aiError);
-          meetingFindings.push({
-            title: event.summary,
-            date: format(new Date(event.start.dateTime), "MMM d"),
-            customers: [],
-            topics: [],
-            summary: `Meeting: ${event.summary} (analysis unavailable)`,
-            keyPoints: [],
-            actionItems: [],
-            relatedFiles: relatedFiles.slice(0, 5).map((f) => f.name),
-          });
+      let parsed: ParsedMeetingAnalysis | null = null;
+      if (jsonMatch) {
+        try {
+          const jsonStr = jsonMatch[1] || jsonMatch[0];
+          parsed = JSON.parse(jsonStr) as ParsedMeetingAnalysis;
+        } catch (parseErr) {
+          console.log("JSON parsing failed for meeting:", event.summary, parseErr);
         }
       }
+
+      if (parsed) {
+        const keyPointsText = (parsed.keyPoints || []).map((p: string) => `* ${p}`).join("\n");
+        const summaryText = `${parsed.summary}\n\n**Key Points:**\n${keyPointsText}`;
+
+        await storage.updateMeetingSummary(meeting.id, {
+          summary: summaryText,
+          outcomes: (parsed.keyPoints || []).join(" | "),
+        });
+
+        // Create action items in parallel
+        const actionItemPromises = (parsed.actionItems || [])
+          .filter((item): item is string => Boolean(item && item.trim()))
+          .map((actionItem) =>
+            storage.createActionItem({
+              meetingId: meeting.id,
+              reportId,
+              description: actionItem.trim(),
+              priority: parsed!.priority || "medium",
+            })
+          );
+        await Promise.all(actionItemPromises);
+
+        return {
+          title: event.summary,
+          date: format(new Date(event.start.dateTime), "MMM d"),
+          customers: parsed.customers || [],
+          topics: parsed.topics || [],
+          summary: parsed.summary || "",
+          keyPoints: parsed.keyPoints || [],
+          actionItems: parsed.actionItems || [],
+          relatedFiles: relatedFiles.slice(0, 5).map((f) => f.name),
+        };
+      } else {
+        console.log("Fallback: Adding meeting to findings without structured data:", event.summary);
+        await storage.updateMeetingSummary(meeting.id, {
+          summary: analysisText.slice(0, 500) || `Meeting: ${event.summary}`,
+        });
+
+        return {
+          title: event.summary,
+          date: format(new Date(event.start.dateTime), "MMM d"),
+          customers: [],
+          topics: [event.summary],
+          summary: analysisText.slice(0, 200) || `Meeting titled "${event.summary}"`,
+          keyPoints: [],
+          actionItems: [],
+          relatedFiles: relatedFiles.slice(0, 5).map((f) => f.name),
+        };
+      }
+    } catch (aiError) {
+      console.log("AI analysis failed for meeting:", event.summary, aiError);
+      return {
+        title: event.summary,
+        date: format(new Date(event.start.dateTime), "MMM d"),
+        customers: [],
+        topics: [],
+        summary: `Meeting: ${event.summary} (analysis unavailable)`,
+        keyPoints: [],
+        actionItems: [],
+        relatedFiles: relatedFiles.slice(0, 5).map((f) => f.name),
+      };
+    }
+  }
+
+  async function processReport(reportId: number, weekStart: Date, weekEnd: Date) {
+    console.log("Starting report processing for report:", reportId);
+    try {
+      console.log("Getting Google Calendar client...");
+      const calendar = await getUncachableGoogleCalendarClient();
+      console.log("Getting Google Drive client...");
+      const drive = await getUncachableGoogleDriveClient();
+      console.log("Clients obtained, fetching events...");
+
+      const eventsResponse = await calendar.events.list({
+        calendarId: "primary",
+        timeMin: weekStart.toISOString(),
+        timeMax: weekEnd.toISOString(),
+        singleEvents: true,
+        orderBy: "startTime",
+        maxResults: 50,
+      });
+
+      const events = eventsResponse.data.items || [];
+      console.log(`Found ${events.length} calendar events`);
+
+      // Process meetings in parallel with concurrency limit
+      const limit = pLimit(MEETING_CONCURRENCY);
+      console.log(`Processing ${events.length} meetings with concurrency limit of ${MEETING_CONCURRENCY}`);
+
+      const meetingPromises = events.map((event) =>
+        limit(() => processSingleMeeting(event, reportId, drive))
+      );
+
+      const results = await Promise.all(meetingPromises);
+      const meetingFindings = results.filter((r): r is MeetingFinding => r !== null);
+
+      console.log(`Successfully processed ${meetingFindings.length} meetings`);
 
       console.log(`\n--- Synthesizing ${meetingFindings.length} meeting findings ---`);
       
@@ -341,11 +405,44 @@ Make it scannable with clear headers, short bullets, and bold text for emphasis.
   app.patch("/api/action-items/:id", async (req, res) => {
     try {
       const id = parseInt(req.params.id);
+      if (isNaN(id)) {
+        return res.status(400).json({ error: "Invalid action item ID" });
+      }
+
       const { isComplete, priority, description } = req.body;
-      const updates: any = {};
-      if (isComplete !== undefined) updates.isComplete = isComplete;
-      if (priority !== undefined) updates.priority = priority;
-      if (description !== undefined) updates.description = description;
+
+      // Type-safe updates object
+      const updates: {
+        isComplete?: boolean;
+        priority?: "high" | "medium" | "low";
+        description?: string;
+      } = {};
+
+      // Validate and set each field
+      if (isComplete !== undefined) {
+        if (typeof isComplete !== "boolean") {
+          return res.status(400).json({ error: "isComplete must be a boolean" });
+        }
+        updates.isComplete = isComplete;
+      }
+
+      if (priority !== undefined) {
+        if (!["high", "medium", "low"].includes(priority)) {
+          return res.status(400).json({ error: "priority must be 'high', 'medium', or 'low'" });
+        }
+        updates.priority = priority;
+      }
+
+      if (description !== undefined) {
+        if (typeof description !== "string" || description.trim().length === 0) {
+          return res.status(400).json({ error: "description must be a non-empty string" });
+        }
+        updates.description = description.trim();
+      }
+
+      if (Object.keys(updates).length === 0) {
+        return res.status(400).json({ error: "No valid updates provided" });
+      }
 
       const item = await storage.updateActionItem(id, updates);
       if (!item) {
@@ -638,9 +735,27 @@ Provide in JSON format:
   app.post("/api/conversations/:id/messages", async (req, res) => {
     try {
       const conversationId = parseInt(req.params.id);
+      if (isNaN(conversationId)) {
+        return res.status(400).json({ error: "Invalid conversation ID" });
+      }
+
       const { content } = req.body;
 
-      await storage.createMessage(conversationId, "user", content);
+      // Validate message content
+      if (!content || typeof content !== "string") {
+        return res.status(400).json({ error: "Message content is required" });
+      }
+
+      const trimmedContent = content.trim();
+      if (trimmedContent.length === 0) {
+        return res.status(400).json({ error: "Message content cannot be empty" });
+      }
+
+      if (trimmedContent.length > 10000) {
+        return res.status(400).json({ error: "Message content exceeds maximum length of 10000 characters" });
+      }
+
+      await storage.createMessage(conversationId, "user", trimmedContent);
 
       const messages = await storage.getMessagesByConversation(conversationId);
 
